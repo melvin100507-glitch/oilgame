@@ -1,0 +1,63 @@
+name: Build modded Engine Sim
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-2022
+    steps:
+      - name: Keep line endings as-is
+        run: git config --global core.autocrlf false
+      - uses: actions/checkout@v4
+
+      - name: Get the game source and apply the mod
+        run: |
+          git clone https://github.com/ange-yaghi/engine-sim.git game
+          git -C game checkout 85f7c3b
+          git -C game submodule update --init --recursive
+          git -C game apply --ignore-whitespace ../oil-mod.patch
+
+      - name: Install Boost
+        id: boost
+        uses: MarkusJx/install-boost@v2.4.5
+        with:
+          boost_version: 1.78.0
+          platform_version: 2022
+          toolset: msvc
+
+      - name: Install Flex, Bison and SDL
+        shell: pwsh
+        run: |
+          choco install winflexbison3 -y
+          $u = "https://github.com/libsdl-org"
+          iwr "$u/SDL/releases/download/release-2.28.5/SDL2-devel-2.28.5-VC.zip" -OutFile sdl.zip
+          iwr "$u/SDL_image/releases/download/release-2.8.2/SDL2_image-devel-2.8.2-VC.zip" -OutFile img.zip
+          Expand-Archive sdl.zip deps
+          Expand-Archive img.zip deps
+          "SDL2DIR=$pwd\deps\SDL2-2.28.5" >> $env:GITHUB_ENV
+          "SDL2IMAGEDIR=$pwd\deps\SDL2_image-2.8.2" >> $env:GITHUB_ENV
+
+      - name: Build
+        env:
+          BOOST_ROOT: ${{ steps.boost.outputs.BOOST_ROOT }}
+        run: |
+          cmake -S game -B build -A x64 -DDISCORD_ENABLED=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build build --config Release --target engine-sim-app
+
+      - name: Package
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory out\bin | Out-Null
+          Copy-Item build\Release\engine-sim-app.exe out\bin
+          Copy-Item "$env:SDL2DIR\lib\x64\SDL2.dll" out\bin
+          Copy-Item "$env:SDL2IMAGEDIR\lib\x64\SDL2_image.dll" out\bin
+          Copy-Item game\assets out\assets -Recurse
+          Copy-Item game\es out\es -Recurse
+          Copy-Item game\dependencies\submodules\delta-studio\engines\basic out\basic -Recurse
+          Set-Content out\bin\delta.conf "../basic`n../assets"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: engine-sim-oil-mod
+          path: out
