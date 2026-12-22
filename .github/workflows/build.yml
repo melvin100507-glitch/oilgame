@@ -19,12 +19,11 @@ jobs:
           git -C game apply --ignore-whitespace ../oil-mod.patch
 
       - name: Install Boost
-        id: boost
-        uses: MarkusJx/install-boost@v2.4.5
-        with:
-          boost_version: 1.78.0
-          platform_version: 2022
-          toolset: msvc
+        shell: pwsh
+        run: |
+          curl.exe -fL --retry 3 -o boost.exe https://archives.boost.io/release/1.78.0/binaries/boost_1_78_0-msvc-14.3-64.exe
+          Start-Process -Wait .\boost.exe -ArgumentList "/VERYSILENT","/SUPPRESSMSGBOXES","/DIR=C:\boost"
+          "BOOST_ROOT=C:\boost" >> $env:GITHUB_ENV
 
       - name: Install Flex, Bison and SDL
         shell: pwsh
@@ -39,8 +38,6 @@ jobs:
           "SDL2IMAGEDIR=$pwd\deps\SDL2_image-2.8.2" >> $env:GITHUB_ENV
 
       - name: Build
-        env:
-          BOOST_ROOT: ${{ steps.boost.outputs.BOOST_ROOT }}
         run: |
           cmake -S game -B build -A x64 -DDISCORD_ENABLED=OFF -DCMAKE_POLICY_VERSION_MINIMUM=3.5
           cmake --build build --config Release --target engine-sim-app
