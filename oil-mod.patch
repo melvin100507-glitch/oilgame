@@ -1,0 +1,540 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9421ab4..a115370 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -237,6 +237,7 @@ add_executable(engine-sim-app WIN32
+     src/load_simulation_cluster.cpp
+     src/mixer_cluster.cpp
+     src/info_cluster.cpp
++    src/dash_cluster.cpp
+ 
+     # Include files
+     include/delta.h
+@@ -272,6 +273,8 @@ add_executable(engine-sim-app WIN32
+     include/load_simulation_cluster.h
+     include/mixer_cluster.h
+     include/info_cluster.h
++    include/dash_cluster.h
++    include/engine_health.h
+ )
+ 
+ target_link_libraries(engine-sim-app
+diff --git a/include/dash_cluster.h b/include/dash_cluster.h
+new file mode 100644
+index 0000000..a42d57f
+--- /dev/null
++++ b/include/dash_cluster.h
+@@ -0,0 +1,47 @@
++#ifndef ATG_ENGINE_SIM_DASH_CLUSTER_H
++#define ATG_ENGINE_SIM_DASH_CLUSTER_H
++
++#include "ui_element.h"
++#include "labeled_gauge.h"
++#include "engine_health.h"
++#include "engine.h"
++#include "simulator.h"
++
++class OilSlider : public UiElement {
++    public:
++        virtual void initialize(EngineSimApplication *app);
++        virtual void render();
++        virtual void onMouseDown(const Point &mouseLocal);
++        virtual void onDrag(const Point &p0, const Point &mouse0, const Point &mouse);
++        void setBounds(const Bounds &b);
++
++        EngineHealth *m_health = nullptr;
++
++    private:
++        Bounds track() const;
++        void setFromX(float x);
++};
++
++class DashCluster : public UiElement {
++    public:
++        virtual void initialize(EngineSimApplication *app);
++        virtual void render();
++
++        void connect(Engine *engine, Simulator *simulator, EngineHealth *health);
++
++    private:
++        enum { Tach, Speed, OilPressure, OilTemp, Coolant, Fuel, Manifold, Battery, Damage, GaugeCount };
++
++        void setup(int i, const char *title, const char *unit, float min, float max,
++                   int minor, int major, float redFrom, float redTo);
++        void renderStatus(const Bounds &bounds);
++
++        LabeledGauge *m_gauges[GaugeCount] = {};
++        OilSlider *m_slider = nullptr;
++        Engine *m_engine = nullptr;
++        Simulator *m_simulator = nullptr;
++        EngineHealth *m_health = nullptr;
++        bool m_mph = true;
++};
++
++#endif /* ATG_ENGINE_SIM_DASH_CLUSTER_H */
+diff --git a/include/engine_health.h b/include/engine_health.h
+new file mode 100644
+index 0000000..5bf0bef
+--- /dev/null
++++ b/include/engine_health.h
+@@ -0,0 +1,97 @@
++#ifndef ATG_ENGINE_SIM_ENGINE_HEALTH_H
++#define ATG_ENGINE_SIM_ENGINE_HEALTH_H
++
++#include <cmath>
++#include <cstdint>
++
++// Simplified oil / temperature / bearing wear model plus a rod knock sound.
++// This is a game model, not a physical simulation.
++struct EngineHealth {
++    double oilLevel = 1.0;      // 0..1, set by the slider
++    double oilPressure = 0.0;   // psi
++    double oilTemp = 25.0;      // deg C
++    double coolantTemp = 25.0;  // deg C
++    double damage = 0.0;        // 0..1, 1 = thrown rod
++    bool forcedKnock = false;
++
++    void setOilLevel(double v) { oilLevel = limit(v); }
++    void repair() { damage = 0.0; forcedKnock = false; }
++    bool blown() const { return damage >= 1.0; }
++
++    double knockSeverity() const {
++        const double worn = (damage > 0.15) ? (damage - 0.15) / 0.85 : 0.0;
++        const double wornSeverity = (damage > 0.15) ? 0.25 + 0.75 * worn : 0.0;
++        return (forcedKnock && wornSeverity < 0.6) ? 0.6 : wornSeverity;
++    }
++
++    void update(double dt, double rpm, double load) {
++        rpm = std::fabs(rpm);
++        load = limit(load);
++        const bool running = rpm > 300.0;
++        const double rpmFrac = limit(rpm / 7000.0);
++        const double starve = limit((1.0 - oilLevel) * 2.0 - 1.0); // below half
++
++        const double oilTarget = running
++            ? 85.0 + 30.0 * load * rpmFrac + 40.0 * starve
++            : 25.0;
++        const double coolantTarget = running
++            ? 88.0 + 18.0 * load * rpmFrac + 10.0 * starve
++            : 25.0;
++        oilTemp += (oilTarget - oilTemp) * limit(dt / 40.0);
++        coolantTemp += (coolantTarget - coolantTemp) * limit(dt / 30.0);
++
++        double viscosity = 1.0;
++        if (oilTemp < 80.0) viscosity += 0.3 * limit((80.0 - oilTemp) / 55.0);
++        else viscosity -= 0.35 * limit((oilTemp - 100.0) / 50.0);
++
++        const double supply = limit((oilLevel - 0.05) / 0.45);
++        double target = 0.0;
++        if (rpm > 50.0) {
++            const double pumped = std::fmin(10.0 + rpm * 0.011, 65.0);
++            target = std::fmin(pumped * viscosity, 90.0) * supply;
++        }
++        oilPressure += (target - oilPressure) * limit(dt / 0.4);
++
++        if (running) {
++            const double needed = std::fmin(8.0 + rpm * 0.007, 45.0);
++            const double deficit = limit((needed - oilPressure) / needed);
++            damage = limit(damage + dt * deficit * (0.02 + 0.06 * load) * (rpm / 4000.0));
++        }
++    }
++
++    static double limit(double v) { return v < 0.0 ? 0.0 : (v > 1.0 ? 1.0 : v); }
++};
++
++// One knock per crankshaft revolution, mixed into the engine audio.
++struct RodKnockSynth {
++    double phase = 0.0;
++    double t = 1.0;
++    uint32_t seed = 0x12345678u;
++
++    int16_t process(int16_t in, double rpm, double severity, double load,
++                    double volume, double sampleRate = 44100.0)
++    {
++        rpm = std::fabs(rpm);
++        if (severity <= 0.0 || rpm < 100.0) return in;
++
++        phase += rpm / 60.0 / sampleRate;
++        if (phase >= 1.0) { phase -= std::floor(phase); t = 0.0; }
++        if (t > 0.05) return in;
++
++        seed = seed * 1664525u + 1013904223u;
++        const double noise = (seed >> 16) / 32768.0 - 1.0;
++        const double twoPi = 6.283185307179586;
++        const double thud = std::sin(twoPi * 190.0 * t) * std::exp(-t / 0.012);
++        const double clack = std::sin(twoPi * 1150.0 * t) * std::exp(-t / 0.004);
++        const double grit = noise * std::exp(-t / 0.002);
++        t += 1.0 / sampleRate;
++
++        const double amp = 14000.0 * severity * (0.5 + 0.5 * load) * volume;
++        double out = in + amp * (0.6 * thud + 0.5 * clack + 0.25 * grit);
++        if (out > 32767.0) out = 32767.0;
++        if (out < -32768.0) out = -32768.0;
++        return static_cast<int16_t>(out);
++    }
++};
++
++#endif /* ATG_ENGINE_SIM_ENGINE_HEALTH_H */
+diff --git a/include/engine_sim_application.h b/include/engine_sim_application.h
+index d7462cd..744f98a 100644
+--- a/include/engine_sim_application.h
++++ b/include/engine_sim_application.h
+@@ -20,6 +20,7 @@
+ #include "load_simulation_cluster.h"
+ #include "mixer_cluster.h"
+ #include "info_cluster.h"
++#include "dash_cluster.h"
+ #include "application_settings.h"
+ #include "transmission.h"
+ 
+@@ -147,6 +148,9 @@ class EngineSimApplication {
+         LoadSimulationCluster *m_loadSimulationCluster;
+         MixerCluster *m_mixerCluster;
+         InfoCluster *m_infoCluster;
++        DashCluster *m_dashCluster;
++        EngineHealth m_health;
++        RodKnockSynth m_knock;
+         SimulationObject::ViewParameters m_viewParameters;
+ 
+         bool m_paused;
+diff --git a/src/dash_cluster.cpp b/src/dash_cluster.cpp
+new file mode 100644
+index 0000000..77a44a5
+--- /dev/null
++++ b/src/dash_cluster.cpp
+@@ -0,0 +1,192 @@
++#include "../include/dash_cluster.h"
++
++#include "../include/engine_sim_application.h"
++#include "../include/constants.h"
++#include "../include/units.h"
++
++#include <climits>
++#include <cmath>
++#include <string>
++
++void OilSlider::initialize(EngineSimApplication *app) {
++    UiElement::initialize(app);
++    m_checkMouse = true;
++}
++
++void OilSlider::setBounds(const Bounds &b) {
++    m_bounds = b;
++    m_mouseBounds = b;
++}
++
++Bounds OilSlider::track() const {
++    return m_bounds.inset(10.0f).horizontalSplit(0.22f, 0.98f).verticalSplit(0.3f, 0.7f);
++}
++
++void OilSlider::setFromX(float x) {
++    if (m_health == nullptr) return;
++    const Bounds t = track();
++    if (t.width() > 0) m_health->setOilLevel((x - t.left()) / t.width());
++}
++
++void OilSlider::onMouseDown(const Point &mouseLocal) {
++    UiElement::onMouseDown(mouseLocal);
++    setFromX(mouseLocal.x);
++}
++
++void OilSlider::onDrag(const Point &p0, const Point &mouse0, const Point &mouse) {
++    setFromX(mouse.x);
++}
++
++void OilSlider::render() {
++    if (m_health == nullptr) return;
++
++    drawFrame(m_bounds, 1.0f, m_app->getForegroundColor(), m_app->getBackgroundColor());
++
++    const float level = static_cast<float>(m_health->oilLevel);
++    const Bounds t = track();
++    drawFrame(t, 1.0f, m_app->getForegroundColor(), m_app->getBackgroundColor());
++
++    const ysVector color = (level < 0.25f) ? m_app->getRed()
++        : (level < 0.5f) ? m_app->getOrange() : m_app->getYellow();
++    if (level > 0.0f) drawBox(t.horizontalSplit(0.0f, level).inset(3.0f), color);
++    drawBox(t.horizontalSplit(std::fmax(level - 0.008f, 0.0f), std::fmin(level + 0.008f, 1.0f)),
++            m_app->getForegroundColor());
++
++    drawText("OIL " + std::to_string(static_cast<int>(level * 100 + 0.5f)) + "%",
++             m_bounds.inset(20.0f).horizontalSplit(0.0f, 0.2f), 24.0f, Bounds::lm);
++}
++
++void DashCluster::initialize(EngineSimApplication *app) {
++    UiElement::initialize(app);
++
++    for (int i = 0; i < GaugeCount; ++i) {
++        m_gauges[i] = addElement<LabeledGauge>();
++    }
++    m_slider = addElement<OilSlider>();
++    m_mph = app->getAppSettings()->speedUnits == "mph";
++
++    setup(Tach, "ENGINE SPEED", "rpm", 0, 8000, 200, 1000, 6500, 8000);
++    setup(Speed, "SPEED", m_mph ? "mph" : "kph", 0, m_mph ? 200.0f : 320.0f, 10, 20, 0, 0);
++    setup(OilPressure, "OIL PRESSURE", "psi", 0, 100, 5, 20, 0, 15);
++    setup(OilTemp, "OIL TEMP", "C", 0, 160, 5, 20, 125, 160);
++    setup(Coolant, "COOLANT (EST.)", "C", 0, 130, 5, 20, 110, 130);
++    setup(Fuel, "FUEL", "%", 0, 100, 5, 25, 0, 10);
++    setup(Manifold, "MANIFOLD", "kPa", 0, 120, 5, 20, 0, 0);
++    setup(Battery, "BATTERY (EST.)", "V", 8, 16, 1, 2, 8, 11);
++    setup(Damage, "BEARING DAMAGE", "%", 0, 100, 5, 20, 60, 100);
++    m_gauges[Battery]->m_precision = 1;
++}
++
++void DashCluster::setup(int i, const char *title, const char *unit, float min, float max,
++                        int minor, int major, float redFrom, float redTo)
++{
++    LabeledGauge *g = m_gauges[i];
++    g->m_title = title;
++    g->m_unit = unit;
++    g->m_precision = 0;
++    g->m_gauge->m_min = min;
++    g->m_gauge->m_max = max;
++    g->m_gauge->m_minorStep = minor;
++    g->m_gauge->m_majorStep = major;
++    g->m_gauge->m_maxMinorTick = INT_MAX;
++    g->m_gauge->m_thetaMin = static_cast<float>(constants::pi) * 1.2f;
++    g->m_gauge->m_thetaMax = -static_cast<float>(constants::pi) * 0.2f;
++    g->m_gauge->m_needleWidth = 4.0f;
++    g->m_gauge->m_gamma = 1.0f;
++    g->m_gauge->m_needleKs = 1000.0f;
++    g->m_gauge->m_needleKd = 50.0f;
++    g->m_gauge->setBandCount((redTo > redFrom) ? 1 : 0);
++    if (redTo > redFrom) {
++        g->m_gauge->setBand({ m_app->getRed(), redFrom, redTo, 3.0f, 6.0f }, 0);
++    }
++}
++
++void DashCluster::connect(Engine *engine, Simulator *simulator, EngineHealth *health) {
++    m_engine = engine;
++    m_simulator = simulator;
++    m_health = health;
++    m_slider->m_health = health;
++}
++
++void DashCluster::render() {
++    if (m_health == nullptr) return;
++
++    drawFrame(m_bounds, 1.0f, m_app->getForegroundColor(), m_app->getBackgroundColor());
++
++    const double rpm = (m_engine != nullptr) ? std::fabs(m_engine->getRpm()) : 0.0;
++    Vehicle *vehicle = (m_simulator != nullptr) ? m_simulator->getVehicle() : nullptr;
++    const double speed = (vehicle != nullptr) ? std::fabs(vehicle->getSpeed()) : 0.0;
++    const double fuelUsed = (m_engine != nullptr)
++        ? units::convert(m_engine->getTotalVolumeFuelConsumed(), units::L) : 0.0;
++    const double manifold = (m_engine != nullptr)
++        ? units::convert(m_engine->getManifoldPressure(), units::kPa) : 101.0;
++    const bool starting = m_simulator != nullptr && m_simulator->m_starterMotor.m_enabled;
++
++    float values[GaugeCount];
++    values[Tach] = static_cast<float>(rpm);
++    values[Speed] = static_cast<float>(units::convert(
++        speed, m_mph ? units::mile / units::hour : units::km / units::hour));
++    values[OilPressure] = static_cast<float>(m_health->oilPressure);
++    values[OilTemp] = static_cast<float>(m_health->oilTemp);
++    values[Coolant] = static_cast<float>(m_health->coolantTemp);
++    values[Fuel] = static_cast<float>(std::fmax(0.0, 100.0 * (1.0 - fuelUsed / 50.0)));
++    values[Manifold] = static_cast<float>(manifold);
++    values[Battery] = starting ? 10.5f : (rpm > 500 ? 14.1f : 12.4f);
++    values[Damage] = static_cast<float>(100.0 * m_health->damage);
++
++    if (m_engine != nullptr) {
++        const float redline = static_cast<float>(units::toRpm(m_engine->getRedline()));
++        const float maxRpm = std::ceil(redline * 1.25f / 1000.0f) * 1000.0f;
++        m_gauges[Tach]->m_gauge->m_max = static_cast<int>(maxRpm);
++        m_gauges[Tach]->m_gauge->setBand({ m_app->getRed(), redline, maxRpm, 3.0f, 6.0f }, 0);
++    }
++
++    const Bounds gaugeArea = m_bounds.verticalSplit(0.14f, 1.0f);
++    Grid grid;
++    grid.h_cells = 5;
++    grid.v_cells = 2;
++    for (int i = 0; i < GaugeCount; ++i) {
++        m_gauges[i]->m_bounds = grid.get(gaugeArea, i % 5, i / 5);
++        m_gauges[i]->m_gauge->m_value = values[i];
++    }
++    m_slider->setBounds(m_bounds.verticalSplit(0.0f, 0.14f));
++
++    renderStatus(grid.get(gaugeArea, 4, 1));
++
++    UiElement::render();
++}
++
++void DashCluster::renderStatus(const Bounds &bounds) {
++    drawFrame(bounds, 1.0f, m_app->getForegroundColor(), m_app->getBackgroundColor());
++
++    Grid rows;
++    rows.h_cells = 1;
++    rows.v_cells = 6;
++    const Bounds body = bounds.inset(8.0f);
++
++    const int gear = (m_simulator != nullptr && m_simulator->getTransmission() != nullptr)
++        ? m_simulator->getTransmission()->getGear() : -1;
++    drawCenteredText("GEAR " + (gear < 0 ? std::string("N") : std::to_string(gear + 1)),
++                     rows.get(body, 0, 0), 24.0f, Bounds::center);
++
++    Vehicle *vehicle = (m_simulator != nullptr) ? m_simulator->getVehicle() : nullptr;
++    const double distance = (vehicle != nullptr)
++        ? units::convert(vehicle->getTravelledDistance(), m_mph ? units::mile : units::km) : 0.0;
++    drawCenteredText("TRIP " + std::to_string(static_cast<int>(distance * 10) / 10) + "."
++                     + std::to_string(static_cast<int>(distance * 10) % 10) + (m_mph ? " mi" : " km"),
++                     rows.get(body, 0, 1), 16.0f, Bounds::center);
++
++    const bool running = m_engine != nullptr && std::fabs(m_engine->getRpm()) > 300;
++    const struct { const char *label; bool on; } lamps[] = {
++        { "LOW OIL", m_health->oilLevel < 0.4 || (running && m_health->oilPressure < 15) },
++        { "OVERHEAT", m_health->oilTemp > 125 || m_health->coolantTemp > 110 },
++        { "ROD KNOCK", m_health->knockSeverity() > 0.0 },
++        { "THROWN ROD", m_health->blown() }
++    };
++    for (int i = 0; i < 4; ++i) {
++        const Bounds lamp = rows.get(body, 0, 2 + i).inset(2.0f);
++        drawFrame(lamp, 1.0f, m_app->getForegroundColor(),
++                  lamps[i].on ? m_app->getRed() : m_app->getBackgroundColor());
++        drawCenteredText(lamps[i].label, lamp, 14.0f, Bounds::center);
++    }
++}
+diff --git a/src/engine_sim_application.cpp b/src/engine_sim_application.cpp
+index 3a47b33..ff212fb 100644
+--- a/src/engine_sim_application.cpp
++++ b/src/engine_sim_application.cpp
+@@ -67,6 +67,7 @@ EngineSimApplication::EngineSimApplication() {
+     m_loadSimulationCluster = nullptr;
+     m_mixerCluster = nullptr;
+     m_infoCluster = nullptr;
++    m_dashCluster = nullptr;
+     m_iceEngine = nullptr;
+     m_mainRenderTarget = nullptr;
+ 
+@@ -77,7 +78,7 @@ EngineSimApplication::EngineSimApplication() {
+     m_gameWindowHeight = 256;
+     m_screenWidth = 256;
+     m_screenHeight = 256;
+-    m_screen = 0;
++    m_screen = 3;
+     m_viewParameters.Layer0 = 0;
+     m_viewParameters.Layer1 = 0;
+ 
+@@ -244,6 +245,20 @@ void EngineSimApplication::process(float frame_dt) {
+ 
+     m_simulator->endFrame();
+ 
++    if (m_iceEngine != nullptr) {
++        const bool wasBlown = m_health.blown();
++        const bool wasKnocking = m_health.knockSeverity() > 0.0;
++        m_health.update(frame_dt * speed, units::toRpm(m_iceEngine->getRpm()), m_speedSetting);
++
++        if (m_health.blown()) {
++            m_iceEngine->getIgnitionModule()->m_enabled = false;
++            if (!wasBlown) m_infoCluster->setLogMessage("THROWN ROD! [K] TO REBUILD");
++        }
++        else if (!wasKnocking && m_health.knockSeverity() > 0.0) {
++            m_infoCluster->setLogMessage("ROD KNOCK - CHECK OIL");
++        }
++    }
++
+     auto duration = proc_t1 - proc_t0;
+     if (iterationCount > 0) {
+         m_performanceCluster->addTimePerTimestepSample(
+@@ -274,7 +289,14 @@ void EngineSimApplication::process(float frame_dt) {
+     const int readSamples = m_simulator->readAudioOutput(maxWrite, samples);
+ 
+     for (SampleOffset i = 0; i < (SampleOffset)readSamples && i < maxWrite; ++i) {
+-        const int16_t sample = samples[i];
++        const int16_t sample = (m_iceEngine != nullptr && !m_health.blown())
++            ? m_knock.process(
++                samples[i],
++                units::toRpm(m_iceEngine->getRpm()) * speed,
++                m_health.knockSeverity(),
++                m_speedSetting,
++                m_simulator->synthesizer().getAudioParameters().volume)
++            : samples[i];
+         if (m_oscillatorSampleOffset % 4 == 0) {
+             m_oscCluster->getAudioWaveformOscilloscope()->addDataPoint(
+                 m_oscillatorSampleOffset,
+@@ -363,7 +385,7 @@ void EngineSimApplication::run() {
+ 
+         if (m_engine.ProcessKeyDown(ysKey::Code::Tab)) {
+             m_screen++;
+-            if (m_screen > 2) m_screen = 0;
++            if (m_screen > 3) m_screen = 0;
+         }
+ 
+         if (m_engine.ProcessKeyDown(ysKey::Code::F)) {
+@@ -664,6 +686,7 @@ void EngineSimApplication::loadScript() {
+     }
+ 
+     loadEngine(engine, vehicle, transmission);
++    m_health.repair();
+     refreshUserInterface();
+ }
+ 
+@@ -773,6 +796,25 @@ void EngineSimApplication::processEngineInput() {
+         fineControlInUse = true;
+     }
+ 
++    if (m_engine.ProcessKeyDown(ysKey::Code::J)) {
++        m_health.forcedKnock = !m_health.forcedKnock;
++        m_infoCluster->setLogMessage(m_health.forcedKnock
++            ? "[J] - ROD KNOCK ON" : "[J] - FORCED ROD KNOCK OFF");
++    }
++
++    if (m_engine.ProcessKeyDown(ysKey::Code::K)) {
++        m_health.repair();
++        m_iceEngine->getIgnitionModule()->m_enabled = true;
++        m_infoCluster->setLogMessage("[K] - ENGINE REBUILT");
++    }
++
++    if (m_engine.ProcessKeyDown(ysKey::Code::OEM_4)) {
++        m_health.setOilLevel(m_health.oilLevel - 0.1);
++    }
++    else if (m_engine.ProcessKeyDown(ysKey::Code::OEM_6)) {
++        m_health.setOilLevel(m_health.oilLevel + 0.1);
++    }
++
+     const double prevTargetThrottle = m_targetSpeedSetting;
+     m_targetSpeedSetting = fineControlMode ? m_targetSpeedSetting : 0.0;
+     if (m_engine.IsKeyDown(ysKey::Code::Q)) {
+@@ -941,6 +983,8 @@ void EngineSimApplication::renderScene() {
+ 
+     m_shaders.CalculateUiCamera(screenWidth, screenHeight);
+ 
++    m_dashCluster->setVisible(m_screen == 3);
++
+     if (m_screen == 0) {
+         Bounds windowBounds((float)screenWidth, (float)screenHeight, { 0, (float)screenHeight });
+         Grid grid;
+@@ -1009,6 +1053,23 @@ void EngineSimApplication::renderScene() {
+         m_mixerCluster->setVisible(false);
+         m_infoCluster->setVisible(false);
+     }
++    else if (m_screen == 3) {
++        Bounds windowBounds((float)screenWidth, (float)screenHeight, { 0, (float)screenHeight });
++        m_engineView->setDrawFrame(true);
++        m_engineView->setBounds(windowBounds.verticalSplit(0.55f, 1.0f));
++        m_engineView->setLocalPosition({ 0, 0 });
++        m_engineView->activate();
++
++        m_dashCluster->m_bounds = windowBounds.verticalSplit(0.0f, 0.55f);
++
++        m_engineView->setVisible(true);
++        m_rightGaugeCluster->setVisible(false);
++        m_oscCluster->setVisible(false);
++        m_performanceCluster->setVisible(false);
++        m_loadSimulationCluster->setVisible(false);
++        m_mixerCluster->setVisible(false);
++        m_infoCluster->setVisible(false);
++    }
+ 
+     const float cameraAspectRatio =
+         m_engineView->m_bounds.width() / m_engineView->m_bounds.height();
+@@ -1060,6 +1121,8 @@ void EngineSimApplication::refreshUserInterface() {
+     m_loadSimulationCluster = m_uiManager.getRoot()->addElement<LoadSimulationCluster>();
+     m_mixerCluster = m_uiManager.getRoot()->addElement<MixerCluster>();
+     m_infoCluster = m_uiManager.getRoot()->addElement<InfoCluster>();
++    m_dashCluster = m_uiManager.getRoot()->addElement<DashCluster>();
++    m_dashCluster->connect(m_iceEngine, m_simulator, &m_health);
+ 
+     m_infoCluster->setEngine(m_iceEngine);
+     m_rightGaugeCluster->m_simulator = m_simulator;
